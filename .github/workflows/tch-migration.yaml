@@ -34,13 +34,38 @@ jobs:
           persist-credentials: false
 
       - name: Push main branch to TCH
+        env:
+          TCH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
+          set -euo pipefail
+          SRC_SHA=$(git rev-parse HEAD)
           SRC_DATE=$(git log -1 --format=%cI)
-          git remote add tch "https://x-access-token:${{ steps.app-token.outputs.token }}@github.com/${{ env.TCH_OWNER }}/${{ env.TCH_REPO }}.git"
-          git checkout --orphan snapshot
-          git add -A
-          GIT_AUTHOR_DATE="$SRC_DATE" GIT_COMMITTER_DATE="$SRC_DATE" \
-          git -c user.name="github-actions[bot]" \
-              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-              commit -m "migrate to TCH"
-          git push tch snapshot:refs/heads/main --force
+          git remote add tch "https://x-access-token:${TCH_TOKEN}@github.com/${TCH_OWNER}/${TCH_REPO}.git"
+
+          # Build on top of the current TCH main instead of replacing it.
+          git fetch --depth=1 tch main
+          PARENT=$(git rev-parse FETCH_HEAD)
+
+          # Area22 tree, minus Area22 workflows and any tch/ dir, plus the
+          # TCH-owned paths from TCH main: tch/** and .github/workflows/tch-*
+          # (tch-migration is Area22's own and is never kept).
+          git read-tree HEAD
+          git rm -r -q --cached --ignore-unmatch -- .github/workflows tch
+          git ls-tree -r "$PARENT" -- tch .github/workflows \
+            | { grep -E $'\t(tch/|\\.github/workflows/tch-[^/]+\\.ya?ml$)' || true; } \
+            | { grep -vE $'\t\\.github/workflows/tch-migration\\.ya?ml$' || true; } \
+            | git update-index --index-info
+          TREE=$(git write-tree)
+
+          if [ "$TREE" = "$(git rev-parse "${PARENT}^{tree}")" ]; then
+            echo "TCH main already up to date"
+            exit 0
+          fi
+
+          COMMIT=$(GIT_AUTHOR_DATE="$SRC_DATE" GIT_COMMITTER_DATE="$SRC_DATE" \
+            git -c user.name="github-actions[bot]" \
+                -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                commit-tree "$TREE" -p "$PARENT" -m "migrate to TCH (area22 ${SRC_SHA})")
+
+          # Fast-forward only: no --force.
+          git push tch "${COMMIT}:refs/heads/main"
