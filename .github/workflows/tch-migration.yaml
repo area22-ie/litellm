@@ -12,6 +12,13 @@ concurrency:
 env:
   TCH_OWNER: TELUS-Connected-Home
   TCH_REPO: tch-sh-smarthome-assistant-litellm
+  # Source tags TCH builds images from, one "tag=<full commit SHA>" per entry.
+  # The commit need not be on main. Each tag is created in TCH at a snapshot:
+  # a commit without parents that holds exactly the listed commit's tree, so
+  # none of its history is pushed. v1.73.6.area22.1 is the LiteLLM proxy image
+  # the charts pin.
+  PINNED_SNAPSHOTS: >-
+    v1.73.6.area22.1=c571d667c9f656f371a402fe240bd8fb7b6f5c29
 
 jobs:
   mirror:
@@ -69,3 +76,82 @@ jobs:
 
           # Fast-forward only: no --force.
           git push tch "${COMMIT}:refs/heads/main"
+
+      - name: Create pinned source tags in TCH
+        env:
+          TCH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          git remote get-url tch >/dev/null 2>&1 \
+            || git remote add tch "https://x-access-token:${TCH_TOKEN}@github.com/${TCH_OWNER}/${TCH_REPO}.git"
+
+          remote_tags=$(git ls-remote --tags tch)
+          tch_commit() {
+            local peeled direct
+            peeled=$(awk -v ref="refs/tags/$1^{}" '$2 == ref { print $1 }' <<<"$remote_tags")
+            direct=$(awk -v ref="refs/tags/$1" '$2 == ref { print $1 }' <<<"$remote_tags")
+            echo "${peeled:-$direct}"
+          }
+
+          # A tag that is in TCH is compared by tree, not by commit id: what
+          # matters is that it holds the pinned source. A tag is never moved.
+          refspecs=()
+          conflicts=0
+          for entry in $PINNED_SNAPSHOTS; do
+            tag="${entry%%=*}"
+            sha="${entry#*=}"
+            if [[ "$entry" != *=* ]]; then
+              echo "::error::PINNED_SNAPSHOTS entry '$entry' is not tag=<commit>."
+              exit 1
+            fi
+            if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::PINNED_SNAPSHOTS entry '$entry' needs the full 40-character commit SHA."
+              exit 1
+            fi
+            if ! git check-ref-format "refs/tags/$tag"; then
+              echo "::error::PINNED_SNAPSHOTS entry '$entry' has an invalid tag name."
+              exit 1
+            fi
+
+            # The commit need not be on main, so fetch it by SHA. Depth 1: its
+            # history is never needed.
+            if ! git fetch --depth=1 --no-tags origin "$sha"; then
+              echo "::error::Commit $sha pinned for $tag is not in this repo."
+              exit 1
+            fi
+            tree=$(git rev-parse "${sha}^{tree}")
+            date=$(git log -1 --format=%cI "$sha")
+
+            if [ -n "$(tch_commit "$tag")" ]; then
+              git fetch --depth=1 --no-tags tch "refs/tags/$tag"
+              existing_tree=$(git rev-parse "FETCH_HEAD^{tree}")
+              if [ "$existing_tree" = "$tree" ]; then
+                echo "$tag is already in TCH with tree $tree"
+              else
+                echo "::error::$tag is in TCH with tree $existing_tree but $sha has tree $tree. Tags are never moved; resolve this by hand."
+                conflicts=1
+              fi
+              continue
+            fi
+
+            # Commit without parents, dated like the source commit, so the same
+            # tree always gives the same snapshot.
+            snap=$(GIT_AUTHOR_DATE="$date" GIT_COMMITTER_DATE="$date" \
+              git -c user.name="github-actions[bot]" \
+                  -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                  -c commit.gpgsign=false \
+                  commit-tree "$tree" -m "snapshot of area22 ${sha}")
+            refspecs+=("${snap}:refs/tags/${tag}")
+            echo "Will create $tag at snapshot $snap (tree $tree)"
+          done
+
+          if [ "$conflicts" -ne 0 ]; then
+            exit 1
+          fi
+          if [ "${#refspecs[@]}" -eq 0 ]; then
+            echo "TCH snapshot tags already up to date"
+            exit 0
+          fi
+
+          # All or nothing, and no --force.
+          git push --atomic tch "${refspecs[@]}"
